@@ -1,0 +1,55 @@
+Modified FAT32 filesystem  (Hard disk)
+
+- there is one FAT
+- no copy of VBR and FSInfo sectors
+- the Dir-entry is different (see below)
+- end-of-cluster-marker is 0xFFFFFFFF
+- higher 4 bits of cluster-number is not reserved
+- a directory is only 1 cluster  ( see FSISDIRFULL)
+- '.' and ".." are not added to normal dirs 
+- multitasking: a task should call FSSAVEPATH before changing directories; when finished the task should call FSRESTOREPATH
+
+Dir-Entry (DE):
+	Filename			0	; 17 bytes (1st byte is length)
+	Attrib				17	; 1 byte
+	Date of creation	18	; 2 bytes	[Year(7), Mon(4), Day(5)]
+	Date of last access	20	; 2 bytes	[Year(7), Mon(4), Day(5)]
+	Date of write		22	; 2 bytes	[Year(7), Mon(4), Day(5)]
+	Cluster number		24	; 4 bytes
+	Filesize			28	; 4 bytes
+
+There is the built-in word "LHD", that loads the ide driver and also the modified FAT32 driver.
+So after boot you can execute:
+LHD . 
+If you don't need the mfat32 driver, execute after LHD:
+FORGET MFAT32
+Then execute:
+HDDET . 
+If you want to use the modified FAT32 driver:
+addrMBR addr VBR FSFORMAT . 
+FSFORMAT executes FSINIT, but later after every boot we need to execute:
+LHD . FSINIT . 
+
+Words:
+FSFORMAT ( mbrAddr vbrAddr -- flag )
+FSINIT  ( -- flag )
+FSINFOUPD  ( -- flag )
+FSINFOSTORE  ( -- flag )
+FSLS  ( flagLongList -- flag )
+FSCD  ( delimcharsdelim  -- flag )
+FSPWD  ( -- flag )
+FSREAD  ( memaddr delimcharsdelim -- len flag ) 
+FSWRITE  ( memaddr sizeinbytes delimcharsdelim -- flag ) 
+FSMKDIR  ( delimcharsdelim -- flag ) 
+FSREN  ( delimCurrNamedelim delimNewNamedelim -- flag ) 
+FSDEL  ( delimcharsdelim -- flag ) 
+FSSAVEPATH  ( -- flag )
+FSRESTOREPATH  ( -- flag )
+
+For debugging:
+FSSHOWFAT  ( fatsectnum len -- flag )
+FSSHOWCURRCLUS  ( len -- clusNum flag )
+FSSHOWCLUS  ( clusNum len -- flag )
+FSSHOWPWD  ( -- flag )
+
+
