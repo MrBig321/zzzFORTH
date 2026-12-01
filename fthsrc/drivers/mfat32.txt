@@ -1,0 +1,821 @@
+( Modified FAT32)
+: MFAT32 ;   ( marker for FORGET)
+
+HEX 
+
+ : KEY? KEYW DISCARD DROP ; 
+
+064C000 CONSTANT FSSECTBUFF 
+064D000 CONSTANT FSCLUSBUFF 
+
+FFFFFFFF CONSTANT FSENDOFCLUS
+
+011 CONSTANT FSMAXNAMELEN 
+
+( Dir-Entry)
+0   CONSTANT FSDENAME      ( 17 bytes, 1st byte is length)
+011 CONSTANT FSDEATTRIB    ( 1 byte)
+012 CONSTANT FSDEDATECR    ( 2 bytes	[Year[7], Mon[4], Day[5]])
+014 CONSTANT FSDEDATELAST  ( 2 bytes	[Year[7], Mon[4], Day[5]])
+016 CONSTANT FSDEDATEWR    ( 2 bytes	[Year[7], Mon[4], Day[5]])
+018 CONSTANT FSDECLUSNUM   ( 4 bytes	[first cluster number])
+01C CONSTANT FSDESIZE      ( 4 bytes)
+
+7 CONSTANT FSMAXDIRDEPTH 
+
+020 CONSTANT FSENTRYLEN
+
+02F CONSTANT FSROOTDIRCHAR 
+02F CONSTANT FSPATHSEPACHAR 
+02F CONSTANT FSDATESEPACHAR 
+
+VARIABLE FSPARTLBABEG
+VARIABLE FSPARTSECTCNT
+
+VARIABLE FSBYTESPERSECT
+VARIABLE FSSECTPERCLUS
+VARIABLE FSRESSECTCNT
+VARIABLE FSFATCNT
+
+VARIABLE FSSECTPERFAT
+VARIABLE FSROOTDIRCLUS
+VARIABLE FSFSINFOSECT
+( VARIABLE FSBOOTSECTCP)
+
+VARIABLE FSMAXCLUSCNTPERWORD
+VARIABLE FSFATBEGLBA
+VARIABLE FSCLUSBEGLBA
+
+VARIABLE FSDIRENTRIESPERCLUS
+
+VARIABLE FSNAMEENTRIESCNT
+VARIABLE FSINITED
+
+CREATE FSPATH FSMAXDIRDEPTH FSMAXNAMELEN * ALLOT 
+CREATE FSDIRCLUSTERS FSMAXDIRDEPTH CELLS ALLOT 
+VARIABLE FSDIRCNT
+CREATE FSPATHSAVED FSMAXDIRDEPTH FSMAXNAMELEN * ALLOT 
+CREATE FSDIRCLUSTERSSAVED FSMAXDIRDEPTH CELLS ALLOT 
+VARIABLE FSDIRCNTSAVED
+
+VARIABLE FSCURRSECTNUM
+-1 FSCURRSECTNUM !
+
+VARIABLE FSFREECLUSCNT
+VARIABLE FSNFREECLUSNUM
+
+: FSCHKPARTTYPE  ( -- flag )
+   FSSECTBUFF 01BE + 4 + C@ 0D = ;  
+
+: FSCLUS2LBA  ( clusNum -- lba )
+   2- FSSECTPERCLUS @ * FSCLUSBEGLBA @ + ;
+
+: FSGFSINFOLBA  ( -- n )
+   FSPARTLBABEG @ FSFSINFOSECT @ + ; 
+
+: FSREADFSINFO  ( -- flag )
+   FSGFSINFOLBA DUP FSSECTBUFF 1 ROT 0 HDREAD INVERT  
+   IF DROP FALSE CR ." Disk read error (FSINFO). " EXIT THEN  
+   FSCURRSECTNUM ! 
+   FSSECTBUFF @ 041615252 <> IF FALSE EXIT THEN 
+   FSSECTBUFF 01E4 + @ 061417272 <> IF FALSE EXIT THEN 
+   FSSECTBUFF 01FC + @ 0AA550000 <> IF FALSE EXIT THEN 
+   FSSECTBUFF 01E8 + @ FSFREECLUSCNT ! 
+   FSSECTBUFF 01EC + @ DUP FSENDOFCLUS = 
+   IF FSNFREECLUSNUM ! TRUE 
+   ELSE DUP FSSECTPERFAT @ 7 LSHIFT U>= IF DROP FALSE ELSE FSNFREECLUSNUM ! TRUE THEN 
+   THEN ;
+
+: FSCLSECTBUFF  ( -- )
+   FSSECTBUFF 0200 ERASE ; 
+
+: FSWRCLUS  ( memaddr clusnum -- flag )
+   FSSECTPERCLUS @ SWAP FSCLUS2LBA 0 HDWRITE ;
+
+: FSCLCLUS  ( clusNum -- flag )
+   FSCLUSBUFF FSSECTPERCLUS @ FSBYTESPERSECT @ * ERASE 
+   FSCLUSBUFF SWAP FSWRCLUS ;  
+
+: FSWRITEFSINFO  ( -- flag )
+   FSCLSECTBUFF
+   FSSECTBUFF 041615252 OVER ! 
+   061417272 OVER 01E4 + !
+   FSFREECLUSCNT @ OVER 01E8 + !  
+   FSNFREECLUSNUM @ OVER 01EC + ! 
+   AA550000 SWAP 01FC + !
+   FSSECTBUFF 1 FSGFSINFOLBA 0 HDWRITE ;   
+
+: FSREADFAT  ( lbaLo -- flag )
+   DUP FSCURRSECTNUM @ = IF DROP TRUE EXIT THEN 
+   DUP FSSECTBUFF 1 ROT FSFATBEGLBA @ + 0 HDREAD 
+   IF FSCURRSECTNUM ! TRUE 
+   ELSE DROP FALSE CR ." FAT read error. " 
+   THEN ; 
+
+: FSWRITEFAT  ( lbaLo -- flag )
+   FSSECTBUFF 1 ROT FSFATBEGLBA @ + 0 HDWRITE 
+   DUP INVERT IF DROP CR ." FAT write error. " THEN ; 
+
+: FSREADCLUS  ( clusnum -- flag )
+   FSCLUS2LBA FSCLUSBUFF FSSECTPERCLUS @ ROT 0 HDREAD ;
+
+: FSREADCURRDIR  ( -- clusnum flag )
+   FSDIRCNT @ DUP 0= 
+   IF DROP FSROOTDIRCLUS @ DUP  
+   ELSE CELLS FSDIRCLUSTERS + @ DUP 
+   THEN FSREADCLUS ;
+
+( prints no space after number, unlike dot )
+: FSPRNSP  ( n -- )
+   S>D <# #S #> TYPE ;
+
+: FSPRDATE  ( addr offs -- )
+   2DUP + W@ 9 RSHIFT 07DC + FSPRNSP FSDATESEPACHAR EMIT 
+   2DUP + W@ 01E0 AND 5 RSHIFT FSPRNSP FSDATESEPACHAR EMIT 
+   + W@ 01F AND U. ;
+
+: FSGNCLUSNUM  ( clusNum -- nextClusNum TRUE ) ( clusNum -- FALSE )
+   DUP 7 RSHIFT FSREADFAT  
+   IF 07F AND 2 LSHIFT FSSECTBUFF + @ TRUE
+   ELSE DROP FALSE 
+   THEN ; 
+
+: FSTOUPPER  ( c -- C )
+   DUP 061 U>= OVER 07A U<= AND IF 020 - THEN ;
+
+: FSCHKNAME  ( caddr1 caddr2 -- flag )
+   2DUP C@ SWAP C@ <> IF 2DROP FALSE EXIT THEN
+   DUP C@ 0 
+   DO 
+     1+ SWAP 1+ SWAP 
+     2DUP C@ FSTOUPPER SWAP C@ FSTOUPPER <> 
+     IF 2DROP FALSE UNLOOP EXIT THEN 
+   LOOP 2DROP TRUE ;
+
+: FSGCONSECCLUSCNT  ( clusNum -- nextClusNum cnt TRUE ) ( clusNum -- FALSE )
+   DUP 0 >R 
+   BEGIN 
+     FSGNCLUSNUM INVERT IF R> 2DROP FALSE EXIT THEN 
+     R> 1+ >R 
+    ( clusNum nextClusNum )   ( R: cnt )
+     DUP FSENDOFCLUS = IF NIP R> TRUE EXIT THEN 
+     R@ FSMAXCLUSCNTPERWORD @ = IF NIP R> TRUE EXIT THEN 
+    ( clusNum nextClusNum )   ( R: cnt )
+     OVER R@ + OVER <> IF NIP R> TRUE EXIT THEN 
+   AGAIN ;
+
+: FSRDFL  ( memaddr clusNum -- flag )  
+   BEGIN
+     DUP FSGCONSECCLUSCNT INVERT 
+     IF 2DROP FALSE CR ." Get count of consecutive clusters error. " EXIT THEN 
+    ( memaddr fileclusnum clusNext cnt )
+     FSSECTPERCLUS @ *   
+	 2>R >R DUP R> FSCLUS2LBA R@ SWAP 0 
+    ( memaddr memaddr cnt fileclusnum 0 ) ( R: clusNext cnt )
+     HDREAD  ( memaddr flag ) ( R: clusNext cnt )
+     INVERT 2R> ROT 
+     ( memaddr clusNext cnt flag )
+     IF DROP 2DROP FALSE CR ." Disk read error. " EXIT THEN
+     ( memaddr clusNext cnt )   ( R: )
+     FSBYTESPERSECT @ * FSSECTPERCLUS @ * ROT + SWAP 
+     CLRTICKS 
+    ( memaddr+ clusNext )
+     DUP FSENDOFCLUS =  
+   UNTIL 2DROP TRUE ;
+
+: FSISNAMEFND  ( caddr -- flag )
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( caddr addrEntry )
+     DUP C@ 0= IF 2DROP FALSE UNLOOP EXIT THEN 
+     2DUP FSCHKNAME IF 2DROP TRUE UNLOOP EXIT THEN 
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP FALSE ;
+
+( offs is in DWORDS)
+: FSFINDFREECLUS  ( startOffs -- offs TRUE ) ( -- FALSE )
+   080 OVER - OVER 2>R 2 LSHIFT FSSECTBUFF + 2R> 
+   DO DUP @ 0= IF DROP I TRUE UNLOOP EXIT THEN CELL+ LOOP DROP FALSE ; 
+
+: FSSCANSECTOR  ( startOffsInSect sectNum -- offsInSector flag )
+    FSREADFAT INVERT IF ABORT THEN FSFINDFREECLUS ; 
+
+: FSSCANSECTORS  ( startOffsInSect endSectNum startSectNum -- offsInSector sectorNum TRUE )  ( ... -- FALSE )
+   DO  
+     I 0<> IF 0 THEN I FSSCANSECTOR 
+     IF I TRUE UNLOOP EXIT THEN 
+     CLRTICKS  
+   LOOP FALSE ;
+
+( Allocate a cluster, searches between start and end, 
+  if found, writes EndOfCluster to it, 
+  if endClusNum is -1, then till the end of FAT, 
+  startClusNum is greater than 2)
+: FSALCLUS  ( endClusNum startClusNum -- clusNum TRUE ) ( ... -- FALSE )
+   >R DUP -1 = IF DROP FSSECTPERFAT @ THEN 7 RSHIFT R>  
+  ( endSectNum startClusNum)
+   DUP 07F AND SWAP 7 RSHIFT 
+  ( endSectNum startOffsInSect startSectNum )
+   >R SWAP R> 
+  ( startOffsInSect endSectNum startSectNum )
+   FSSCANSECTORS  
+   IF 
+     OVER 2 LSHIFT FSSECTBUFF + FSENDOFCLUS SWAP ! 
+     DUP FSWRITEFAT 
+     IF 7 LSHIFT + TRUE ELSE FALSE THEN 
+   ELSE FALSE 
+   THEN ;
+
+: GFREECLUS  ( -- clusNum TRUE )  ( -- FALSE )
+   FSNFREECLUSNUM @ FSENDOFCLUS = 
+   IF FSSECTPERFAT @ 7 LSHIFT FSROOTDIRCLUS @ 1+ FSALCLUS 
+   ELSE FSSECTPERFAT @ 7 LSHIFT FSNFREECLUSNUM @ FSALCLUS DUP
+        INVERT IF DROP FSNFREECLUSNUM @ FSROOTDIRCLUS @ 1+ FSALCLUS THEN 
+   THEN 
+   IF DUP FSNFREECLUSNUM ! TRUE 
+   ELSE FALSE CR ." Get free clusternum error! " 
+   THEN ;
+
+( Sets name, attrib and dates. Sets clusNum and fileSize to zero)
+: FILLDIRENTRY  ( caddr attribByte addrEntry -- )
+   ROT OVER OVER C@ 1+ CMOVE 
+   SWAP OVER FSDEATTRIB + C!  
+   DUP GDATE SWAP 2DUP FSDEDATECR + W! 2DUP FSDEDATELAST + W! FSDEDATEWR + W! 
+   0 OVER FSDECLUSNUM + ! 0 SWAP FSDESIZE + ! ;
+
+: FILLDIRENTRY2  ( clusNum fileSizeInBytes addrEntry -- )
+   SWAP OVER FSDESIZE + ! FSDECLUSNUM + ! ;
+
+: FSDECFREECLUSCNT  ( -- )
+   FSFREECLUSCNT @ FSENDOFCLUS <> IF -1 FSFREECLUSCNT +! THEN ;
+
+: FSCDIRENTRY  ( caddr attrbyte fileSizeInBytes addrEntry -- clusNum TRUE )   ( ... -- FALSE )
+   SWAP OVER 2>R FILLDIRENTRY GFREECLUS INVERT 2R> ROT
+   IF 2DROP FALSE EXIT THEN 2>R DUP 2R> FILLDIRENTRY2 FSDECFREECLUSCNT TRUE ; 
+
+( dir is full if there is no deleted entry till first zero and 
+  first zero entry is at the last entry of the cluster)
+: FSISDIRFULL  ( -- flag )
+   TRUE FSCLUSBUFF FSDIRENTRIESPERCLUS @ 1- 0 DO DUP C@ DUP 0= SWAP 0E5 = OR IF 2DROP FALSE UNLOOP EXIT THEN FSENTRYLEN + LOOP DROP ; 
+
+: FSSCLUSNUM  ( clusNum val -- flag )
+   OVER 7 RSHIFT FSREADFAT  
+   IF 
+     OVER 07F AND 2 LSHIFT FSSECTBUFF + ! 
+     7 RSHIFT FSWRITEFAT 
+   ELSE 2DROP FALSE
+   THEN ;
+
+( Sets clusNumNext to ClusNum, 
+  writes EndOfCluster to clusNumNext in FAT) 
+: FSSNCLUSNUM  ( clusNum clusNumNext -- flag )
+   DUP FSENDOFCLUS FSSCLUSNUM IF FSSCLUSNUM ELSE 2DROP FALSE THEN ;
+
+: FSWRFL  ( memaddr clusNum clusCnt -- flag )
+   0 DO 
+    ( memaddr clusNum )
+     2DUP FSWRCLUS INVERT IF 2DROP FALSE UNLOOP EXIT THEN 
+    ( memaddr clusnum )
+     I R@ 1- = IF NIP FSENDOFCLUS FSSCLUSNUM UNLOOP EXIT THEN 
+     SWAP FSBYTESPERSECT @ FSSECTPERCLUS @ * + SWAP 
+    ( memaddr+ clusnum )
+     GFREECLUS INVERT IF 2DROP FALSE UNLOOP EXIT THEN 
+    ( memaddr+ clusnum clusNumNew )
+     SWAP OVER FSSNCLUSNUM IF FSDECFREECLUSCNT ELSE 2DROP FALSE UNLOOP EXIT THEN 
+     CLRTICKS 
+   LOOP 2DROP TRUE ;
+
+VARIABLE FSNEXTSET
+
+( Updates free-cluster-cnt from the given sector sector from given offset)
+: FSUPDFREECLUSCNT  ( startOffs -- )
+   DUP 2 LSHIFT FSSECTBUFF + 080 ROT 
+   DO DUP @ 0= IF FSNFREECLUSNUM @ FSENDOFCLUS = IF I FSNFREECLUSNUM ! THEN 1 FSFREECLUSCNT +! THEN 4 + LOOP DROP ;
+
+: FSLOADSECTOR  ( startOffsInSect sectNum -- )
+    FSREADFAT IF FSUPDFREECLUSCNT THEN ; 
+
+: FSSCANFAT  ( -- ) 
+   FSSECTPERFAT @  0
+   DO  
+     I 0= IF 3 ELSE 0 THEN I FSLOADSECTOR 
+     FSNEXTSET @ INVERT IF FSNFREECLUSNUM @ FSENDOFCLUS 0<> IF I 7 LSHIFT FSNFREECLUSNUM +! TRUE FSNEXTSET ! THEN THEN
+     CLRTICKS 
+     I 064 MOD 0= IF 02A EMIT THEN 
+   LOOP ;
+
+: FSISDIREMPTY  ( clusNum -- flag )
+   FSREADCLUS 
+   IF FSCLUSBUFF BEGIN DUP C@ DUP 0E5 = SWAP 0= OR INVERT IF DROP FALSE EXIT THEN DUP FSENTRYLEN + SWAP C@ 0=  UNTIL DROP TRUE 
+   ELSE FALSE
+   THEN ; 
+
+VARIABLE FSLASTFAT 
+
+: FSINITLF  ( -- )
+  -1 FSLASTFAT ! ; 
+
+: FSSLASTFAT  ( -- flag ) 
+   FSLASTFAT @ DUP -1 <> IF FSWRITEFAT FSINITLF ELSE DROP TRUE THEN ; 
+
+: FSZEROCLUSCHAIN ( clusNum -- flag )
+   FSINITLF 
+   BEGIN 
+     ( clusNum )
+     DUP 7 RSHIFT DUP FSLASTFAT @ <> 
+     ( clusNum fatNum flag )
+     IF FSSLASTFAT INVERT IF 2DROP FALSE EXIT THEN 
+        DUP FSLASTFAT ! FSREADFAT INVERT IF DROP FALSE EXIT THEN 
+     ELSE DROP 
+     THEN 
+     ( clusNum )
+     07F AND 2 LSHIFT FSSECTBUFF + DUP @ 0 ROT ! 
+     DUP FSENDOFCLUS =
+   UNTIL DROP FSSLASTFAT ;
+
+: FSSTOREROOT  ( -- )
+   1 FSPATH C! FSROOTDIRCHAR FSPATH 1+ C! ; 
+
+VARIABLE FSMAXLBA
+
+: FSCMAXLBA  ( -- )
+   FFFFFFFF. HD2MAXLBA 2@ DU< 
+   IF FFFFFFFF ELSE HD2MAXLBA 2@ D>S THEN FSMAXLBA ! ; 
+
+: FSUPDMBR  ( mbrAddr -- )
+   080 OVER 01BE + C!   
+   0D OVER 01C2 + C!   
+   FSPARTLBABEG @ OVER 01C6 + ! 
+   FSMAXLBA @ SWAP 01CA + ! ; 
+
+: FSUPDVBR  ( vbrAddr -- )
+   FSSECTPERFAT @ OVER 024 + !
+   FSSECTPERCLUS @ OVER 0D + C!
+   FSMAXLBA @ SWAP 020 + ! ;
+
+( calculate sectors per cluster)
+: FSCSECTPERCLUS  ( -- )
+  ( to GB:)
+   HD2CAP 2@ 0A DRSHIFT D>S DUP 010 >
+   IF DROP 020
+   ELSE 8 > IF 010 ELSE 8 THEN 
+   THEN FSSECTPERCLUS ! ;
+
+: FSCSECTPERFAT  ( n -- sectCntOfFAT )
+   FSMAXLBA @ SWAP - FSSECTPERCLUS @ / ( clusCnt )
+   2 LSHIFT ( clusCntDWORDS )
+   9 RSHIFT ( sectorCntOfFAT ) ;
+
+: FSWRMBR  ( mbrAddr -- flag )
+   1 0 0 HDWRITE ;  
+
+: FSWRVBR  ( vbrAddr -- flag )
+   1 FSPARTLBABEG @ 0 HDWRITE ;  
+
+( calculate LBAs)
+: FSINITVARS  ( -- )
+   FSPARTLBABEG @ FSRESSECTCNT @ + DUP FSFATBEGLBA ! FSSECTPERFAT @ + FSCLUSBEGLBA ! 
+   FSSECTPERFAT @ 7 LSHIFT FSFREECLUSCNT ! FFFFFFFF FSNFREECLUSNUM ! ;
+
+: GETSYM  ( -- n )
+   02A GET-XY DROP 2 MOD + ; 
+
+: FSERASEFAT  ( -- flag )
+   FSSECTPERFAT @ 0 
+   DO 
+     I FSWRITEFAT INVERT IF CR FALSE UNLOOP EXIT THEN 
+     I 064 MOD 0= IF GETSYM EMIT THEN 
+   LOOP CR TRUE ; 
+
+: FSCHK  ( caddr -- flag ) 
+   FSINITED @ INVERT DUP  
+   IF NIP CR ." FS not inited error. " EXIT THEN 
+   DROP C@ FSMAXNAMELEN U>= DUP IF CR ." Name too long error. " EXIT THEN 
+   DROP FSFREECLUSCNT @ FSENDOFCLUS = DUP IF CR ." Free clusters-count unknown, error!" THEN ;  
+
+: FSDIRCHK  ( caddr -- flag )
+   FSISDIRFULL DUP 
+   IF NIP CR ." Directory is full! " 
+   ELSE DROP FSISNAMEFND DUP IF CR ." Name already exists error! " THEN 
+   THEN ; 
+
+: FSCCLUSCNT  ( sizeinbytes -- cnt )
+   DUP 0<> IF FSSECTPERCLUS @ 9 LSHIFT /MOD SWAP 0<> IF 1+ THEN ELSE DROP 0 THEN ;
+
+: FSCROOTDIR ( -- flag ) 
+   FSROOTDIRCLUS @ FSCLCLUS DUP 
+   IF DROP FSROOTDIRCLUS @ FSENDOFCLUS FSSCLUSNUM THEN ;  
+
+( *** Public words ***)
+
+: FSINIT  ( -- flag )
+   FALSE FSINITED ! 0 FSDIRCNT ! 0 FSDIRCNTSAVED ! -1 FSCURRSECTNUM !
+   FSENDOFCLUS FSFREECLUSCNT ! FSENDOFCLUS FSNFREECLUSNUM !
+   FSSECTBUFF 1 0 0 HDREAD INVERT 
+   IF FALSE CR ." Disk read error (MBR). " EXIT THEN
+   FSCHKPARTTYPE INVERT IF FALSE CR ." Partition-type is not MFAT32. " THEN 
+   FSSECTBUFF 01BE + 8 + DUP @ FSPARTLBABEG ! 
+   4 + @ FSPARTSECTCNT ! 
+   FSPARTLBABEG @ 0<> 
+   IF 
+     FSSECTBUFF 1 FSPARTLBABEG @ 0 HDREAD INVERT 
+     IF FALSE CR ." Disk read error (VBR). " EXIT THEN
+   THEN 
+   FSSECTBUFF 0B + W@ FSBYTESPERSECT ! 
+   FSSECTBUFF 0D + C@ FSSECTPERCLUS ! 
+   FSSECTBUFF 0E + W@ FSRESSECTCNT ! 
+   FSSECTBUFF 10 + C@ FSFATCNT ! 
+   FSSECTBUFF 024 + @ FSSECTPERFAT ! 
+   FSSECTBUFF 02C + @ FSROOTDIRCLUS ! 
+   FSSECTBUFF 030 + W@ FSFSINFOSECT ! 
+(   FSSECTBUFF 032 + W@ FSBOOTSECTCP ! )
+   0100 FSMAXCLUSCNTPERWORD !
+   FSBYTESPERSECT @ 0200 = 
+   FSFATCNT @ 1 = 
+   FSSECTBUFF 01FE + W@ 0AA55 = AND AND INVERT
+   IF FALSE CR ." Invalid MFAT32. " EXIT THEN 
+   FSROOTDIRCLUS @ FSDIRCLUSTERS ! FSSTOREROOT
+   FSPARTLBABEG @ FSRESSECTCNT @ + DUP FSFATBEGLBA ! 
+   FSFATCNT @ FSSECTPERFAT @ * + FSCLUSBEGLBA !
+   FSSECTPERCLUS @ 4 LSHIFT FSDIRENTRIESPERCLUS ! 
+   FSREADFSINFO IF TRUE FSINITED ! ELSE CR ." Read FSInfo error. " THEN 
+   FSINITED @ ;
+
+: FSINFO  ( -- flag )
+   FSINITED @ 
+   IF 
+     CR ." FSInfo:" 
+     CR ." FAT begin LBA: " FSFATBEGLBA ? 
+     CR ." Sectors per FAT: " FSSECTPERFAT ?
+     CR ." Clusters begin LBA: " FSCLUSBEGLBA ? 
+     CR ." Sectors per cluster: " FSSECTPERCLUS ? 
+     CR ." Free clusters count: " FSFREECLUSCNT ? 
+     CR ." Most recently allocated clusternum: " FSNFREECLUSNUM ? 
+     CR TRUE 
+   ELSE FALSE CR ." FS not inited error. " 
+   THEN ; 
+
+: FSINFOUPD  ( -- flag )
+   FSINITED @ INVERT 
+   IF FALSE CR ." FS not inited error. " EXIT THEN 
+   FSENDOFCLUS FSNFREECLUSNUM !
+   0 FSFREECLUSCNT ! FSSCANFAT 
+   FSWRITEFSINFO DUP INVERT IF CR ." Writing FSINFO error!" THEN ; 
+
+: FSINFOSTORE  ( -- flag )
+   FSINITED @ INVERT 
+   IF FALSE CR ." FS not inited error. " EXIT THEN 
+   FSWRITEFSINFO DUP INVERT IF CR ." Writing FSINFO error!" THEN ; 
+
+: FSLS  ( flagLongList -- flag )
+   FSINITED @ INVERT 
+   IF DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   -1 FSCURRSECTNUM ! FSREADCURRDIR NIP INVERT 
+   IF DROP FALSE CR ." Read current directory error. " EXIT THEN 
+   CR FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( flagLongList addrEntry )
+     DUP C@ 0= IF 2DROP TRUE UNLOOP EXIT THEN 
+     DUP C@ 0E5 <> 
+     IF 
+     ( flagLongList addrEntry )
+       DUP COUNT TYPE SPACE 
+       OVER 
+       IF 
+         DUP FSDEATTRIB + C@ 010 AND 0<> IF ." d " THEN 
+         DUP FSDEDATECR FSPRDATE DUP FSDEDATELAST FSPRDATE 
+         DUP FSDEDATEWR FSPRDATE DUP FSDESIZE + ? CR 
+       THEN 
+     THEN 
+    ( flagLongList addrEntry )
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP TRUE ;
+
+: FSCD  ( delimcharsdelim  -- flag )
+   022 WORD 
+   FSINITED @ INVERT 
+   IF DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   DUP C@ FSMAXNAMELEN U>= 
+   IF DROP FALSE CR ." Name too long error. " EXIT THEN 
+   -1 FSCURRSECTNUM !
+   FSDIRCNT @ FSMAXDIRDEPTH U>= 
+   IF DROP FALSE CR ." Max directory depth." EXIT THEN 
+  ( caddr )
+   DUP C@ 1 = 
+   IF 
+     DUP 1+ C@ 02E = IF DROP TRUE EXIT THEN 
+     DUP 1+ C@ FSROOTDIRCHAR = IF DROP 0 FSDIRCNT ! TRUE EXIT THEN 
+   THEN 
+   DUP C@ 2 = 
+   IF 
+     DUP 1+ W@ 02E2E =  
+     IF 
+       FSDIRCNT @ 0= 
+       IF DROP FALSE EXIT 
+       ELSE DROP -1 FSDIRCNT +! TRUE EXIT 
+       THEN 
+     THEN 
+   THEN
+  ( caddr )
+   FSREADCURRDIR NIP INVERT 
+   IF DROP FALSE CR ." Read current directory error. " EXIT THEN 
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( caddr addrEntry )
+     DUP C@ 0= IF 2DROP FALSE EXIT THEN 
+     DUP C@ 0E5 <> 
+     IF 
+       DUP FSDEATTRIB + C@ 010 AND 0<>   ( directory?)
+       IF 
+         2DUP FSCHKNAME 
+       ( caddr addrEntry flag )
+         IF ( copy name)
+           SWAP FSDIRCNT @ 1+ FSMAXNAMELEN * FSPATH + FSMAXNAMELEN CMOVE 
+         ( addrEntry )
+           FSDECLUSNUM + @ 1 FSDIRCNT +! FSDIRCNT @ 2 LSHIFT FSDIRCLUSTERS + ! 
+           TRUE EXIT 
+         THEN
+       THEN
+     THEN 
+    ( caddr addrEntry )
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP FALSE ;
+
+: FSPWD  ( -- flag )
+   FSINITED @ INVERT 
+   IF FALSE CR ." FS not inited error. " EXIT THEN 
+   CR FSPATH FSDIRCNT @ 1+ 0 
+   DO DUP COUNT TYPE I 0<> IF FSPATHSEPACHAR EMIT THEN FSMAXNAMELEN + 
+   LOOP DROP TRUE CR ; 
+
+: FSREAD  ( memaddr delimcharsdelim -- len flag ) 
+   022 WORD 
+   FSINITED @ INVERT 
+   IF 2DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   DUP C@ FSMAXNAMELEN U>= 
+   IF 2DROP FALSE CR ." Name too long error. " EXIT THEN 
+   -1 FSCURRSECTNUM !
+  ( memaddr caddr )
+   FSREADCURRDIR NIP INVERT 
+   IF 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+  ( memaddr caddr )
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+   ( memaddr caddr addrEntry )
+     DUP C@ 0= IF 2DROP 2DROP FALSE EXIT THEN 
+     DUP C@ 0E5 <> 
+     IF 
+       DUP FSDEATTRIB + C@ 010 AND 0=  ( not dir?)
+     ( memaddr caddr addrEntry flag )
+       IF 
+         2DUP FSCHKNAME 
+         IF 
+           NIP  
+          ( memaddr addrEntry )
+           DUP FSDESIZE + @ SWAP FSDECLUSNUM + @ 
+          ( memaddr filesize clusnum )
+         ( if clusnum or filelength is zero)
+           2DUP 0= SWAP 0= OR IF DROP 2DROP 0 TRUE EXIT THEN 
+           >R SWAP R>    ( filesize memaddr clusnum )
+           FSRDFL     ( filesize flag )  
+           IF TRUE 
+           ELSE DROP 0 FALSE 
+           THEN EXIT
+         THEN 
+       THEN 
+     THEN 
+    ( memaddr caddr addrEntry )
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP DROP FALSE ;
+
+: FSWRITE  ( memaddr sizeinbytes delimcharsdelim -- flag ) 
+   022 WORD 
+   DUP FSCHK IF DROP 2DROP FALSE EXIT THEN -1 FSCURRSECTNUM !
+   FSREADCURRDIR INVERT 
+   IF 2DROP 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+  ( memaddr sizeinbytes caddr dirclusnum ) 
+   OVER FSDIRCHK IF 2DROP 2DROP FALSE EXIT THEN 
+   >R OVER FSCCLUSCNT R> 
+  ( memaddr sizeinbytes caddr cluscnt dirclusnum )
+   OVER FSFREECLUSCNT @ U>= 
+   IF 2DROP 2DROP DROP FALSE CR ." No enough free clusters error!" EXIT THEN 
+   2SWAP 0 ROT 
+  ( memaddr cluscnt dirclusnum caddr 0 sizeinbytes )
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( memaddr cluscnt dirclusnum caddr 0 sizeinbytes addrEntry )
+     DUP C@ 0= OVER C@ 0E5 = OR  
+     IF 
+       FSCDIRENTRY  
+       IF 
+        ( memaddr cluscnt dirclusnum clusnum ) 
+         FSCLUSBUFF ROT FSWRCLUS 
+        ( memaddr cluscnt clusnum flag ) 
+         IF OVER 0<> 
+          IF SWAP FSWRFL DUP INVERT IF CR ." Writing file-clusters failed." THEN  
+          ELSE DROP 2DROP TRUE THEN 
+         THEN 
+       ELSE 2DROP DROP ." Creating dir-entry failed." FALSE 
+       THEN EXIT 
+     THEN
+     FSENTRYLEN + CLRTICKS
+   LOOP DROP 2DROP 2DROP 2DROP FALSE ;
+
+: FSMKDIR  ( delimcharsdelim -- flag ) 
+   022 WORD 
+   DUP FSCHK IF DROP EXIT FALSE THEN -1 FSCURRSECTNUM !
+   FSREADCURRDIR INVERT 
+   IF 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+  ( caddr dirclusnum ) 
+   OVER FSDIRCHK IF 2DROP FALSE EXIT THEN 
+   1 FSFREECLUSCNT @ U>= 
+   IF 2DROP FALSE CR ." No enough free clusters error!" EXIT THEN 
+  ( caddr dirclusnum ) 
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( caddr dirclusnum addrEntry ) 
+     DUP C@ 0= OVER C@ 0E5 = OR  
+     IF 
+      ( caddr dirclusnum addrEntry ) 
+       >R SWAP 010 0 R> FSCDIRENTRY   
+      ( dirclusnum clusnum flag )
+       IF FSCLUSBUFF ROT FSWRCLUS 
+       ( clusnum flag )
+         IF FSCLCLUS THEN 
+       ELSE 2DROP FALSE
+       THEN EXIT
+     THEN
+    ( caddr dirclusnum addrEntry ) 
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP DROP FALSE ;
+
+CREATE NAMEARR FSMAXNAMELEN ALLOT 
+
+( rename file or directory)
+( Note: use the delimiterchar [022 is "] between the two names, 
+  otherwise space[s] will be added to the beginning of the name)
+: FSREN  ( delimCurrNamedelim delimNewNamedelim -- flag ) 
+   022 WORD NAMEARR FSMAXNAMELEN CMOVE 022 WORD
+  ( caddrToNewName )
+   FSINITED @ INVERT 
+   IF DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   DUP C@ FSMAXNAMELEN U>= NAMEARR C@ FSMAXNAMELEN U>= OR  
+   IF DROP FALSE CR ." Name too long error. " EXIT THEN 
+   FSFREECLUSCNT @ FSENDOFCLUS = 
+   IF DROP FALSE CR ." Free clusters-count unknown, error!" EXIT THEN 
+   -1 FSCURRSECTNUM !
+   FSREADCURRDIR INVERT 
+   IF 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+  ( caddrToNewName dirclusnum ) 
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( caddrToNewName dirclusnum addrEntry ) 
+     DUP C@ 0= IF DROP 2DROP FALSE EXIT THEN 
+     DUP C@ 0E5 <> 
+     IF 
+     ( caddrToNewName dirclusnum addrEntry )
+       DUP NAMEARR FSCHKNAME 
+       IF  ( caddrToNewName dirclusnum addrEntry ) 
+         ROT SWAP FSMAXNAMELEN CMOVE 
+         ( dirclusnum )
+         FSCLUSBUFF SWAP FSWRCLUS EXIT
+       THEN 
+     THEN 
+    ( caddrToNewName dirclusnum addrEntry )
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP DROP FALSE ;
+
+: FSDEL  ( delimcharsdelim -- flag ) 
+   022 WORD 
+   FSINITED @ INVERT 
+   IF DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   DUP C@ FSMAXNAMELEN U>= 
+   IF DROP FALSE CR ." Name too long error. " EXIT THEN 
+   -1 FSCURRSECTNUM !
+   FSREADCURRDIR INVERT 
+   IF 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+  ( caddr dirclusnum ) 
+   FSCLUSBUFF FSDIRENTRIESPERCLUS @ 0
+   DO 
+  ( caddr dirclusnum addrEntry ) 
+     DUP C@ 0= IF DROP 2DROP FALSE EXIT THEN 
+     DUP C@ 0E5 <> 
+     IF 
+      ( caddr dirclusnum addrEntry ) 
+       DUP 3 PICK FSCHKNAME 
+      ( caddr dirclusnum addrEntry flag ) 
+       IF 
+         ROT DROP DUP FSDEATTRIB + C@ 010 AND 0<>  
+        ( dirclusnum addrEntry flag ) 
+         IF  ( directory:)  
+          ( Check if dir is empty)
+           DUP FSDECLUSNUM + @ FSISDIREMPTY INVERT 
+           IF 2DROP FALSE CR ." Directory is not empty!" EXIT THEN 
+           FSREADCURRDIR INVERT 
+           IF 2DROP DROP FALSE CR ." Read current directory error. " EXIT THEN 
+          ( get clusNum and set it in FAT to zero)
+           DROP DUP FSDECLUSNUM + @ 0 FSSCLUSNUM
+          ( dirclusnum addrEntry flag ) 
+           IF 
+            ( set addrEntry to 0E5)
+             0E5 SWAP C!
+            ( Write dircluster to disk)
+             FSCLUSBUFF SWAP FSWRCLUS EXIT 
+           ELSE 2DROP ." Clearing FAT-entry error! " FALSE EXIT 
+           THEN 
+         ELSE  ( file:)
+           DUP FSDECLUSNUM + @ DUP 0<> IF FSZEROCLUSCHAIN ELSE DROP TRUE THEN  
+          ( dirclusnum addrEntry flag ) 
+           IF 
+            ( set addrEntry to 0E5)
+             0E5 SWAP C!
+            ( Write dircluster to disk)
+             FSCLUSBUFF SWAP FSWRCLUS EXIT 
+           ELSE 2DROP FALSE EXIT 
+           THEN 
+         THEN
+       THEN 
+     THEN
+    ( caddr dirclusnum addrEntry ) 
+     FSENTRYLEN + CLRTICKS
+   LOOP 2DROP DROP FALSE ;
+
+( In case of multitasking a task should save path before changing it)
+: FSSAVEPATH  ( -- flag )
+   FSINITED @ INVERT 
+   IF FALSE CR ." FS not inited error. " EXIT THEN 
+   -1 FSCURRSECTNUM !
+   FSDIRCNT @ FSDIRCNTSAVED !
+   FSPATH FSPATHSAVED FSDIRCNT @ FSMAXNAMELEN * CMOVE 
+   FSDIRCLUSTERS FSDIRCLUSTERSSAVED FSDIRCNT @ CELLS CMOVE ; 
+
+( In case of multitasking a task should restore path after changing it)
+: FSRESTOREPATH  ( -- flag )
+   FSINITED @ INVERT 
+   IF FALSE CR ." FS not inited error. " EXIT THEN 
+   -1 FSCURRSECTNUM !
+   FSDIRCNTSAVED @ FSDIRCNT !
+   FSPATHSAVED FSPATH FSDIRCNT @ FSMAXNAMELEN * CMOVE 
+   FSDIRCLUSTERSSAVED FSDIRCLUSTERS FSDIRCNT @ CELLS CMOVE ; 
+
+: FSFORMAT  ( mbrAddr vbrAddr -- flag )
+   -1 FSCURRSECTNUM !
+   CR ." HD-capacity (in MB): " HD2CAP 2@ D. 
+   CR ." Max LBA: " HD2MAXLBA 2@ D. 
+   FSCMAXLBA FSMAXLBA @ S>D HD2MAXLBA 2@ D= INVERT 
+   IF CR ." Using only max LBA: " FSMAXLBA ? THEN 
+  ( mbrAddr vbrAddr )
+   FSCSECTPERCLUS CR ." Sectors per cluster: " FSSECTPERCLUS ?
+   0 FSCSECTPERFAT FSSECTPERFAT ! 
+   CR ." Sectors per FAT: " FSSECTPERFAT ?
+  ( mbrAddr vbrAddr )
+   DUP 02C + @ FSROOTDIRCLUS ! DUP 01C + @ FSPARTLBABEG ! 
+   DUP 0E + W@ FSRESSECTCNT ! DUP 030 + W@ FSFSINFOSECT ! FSINITVARS 
+  ( mbrAddr vbrAddr )
+   OVER FSUPDMBR DUP FSUPDVBR 
+  ( mbrAddr vbrAddr )
+   CR ." Writing MBR" SWAP FSWRMBR INVERT ABORT" Writing MBR error! " 
+  ( vbrAddr )
+   CR ." Writing VBR to sector: " FSPARTLBABEG @ U. 
+   FSWRVBR INVERT ABORT" Writing VBR error! " 
+   CR ." Writing FSInfo to sector: " FSGFSINFOLBA U. 
+   FSWRITEFSINFO INVERT ABORT" Writing FSInfo error! " 
+   FSCLSECTBUFF CR ." Erasing FAT ..." FSERASEFAT INVERT 
+   ABORT" Clearing sectors of FAT error! " 
+   CR ." Initializing FS ... "
+   FSINIT DUP IF DROP CR ." Creating root directory. " FSCROOTDIR THEN ; 
+
+( ***** Words for debugging *****)
+
+: FSSHOWFAT  ( fatsectnum len -- flag )
+   FSINITED @ INVERT 
+   IF 2DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   SWAP FSREADFAT  
+   IF CR FSSECTBUFF SWAP DUMP TRUE ELSE DROP FALSE THEN ; 
+
+: FSSHOWCURRCLUS  ( len -- clusNum flag )
+   FSINITED @ INVERT 
+   IF DROP 0 FALSE CR ." FS not inited error. " EXIT THEN 
+   FSREADCURRDIR INVERT 
+   IF 2DROP FALSE CR ." Read current directory error. " EXIT THEN 
+   FSCLUSBUFF ROT DUMP TRUE ;
+
+: FSSHOWCLUS  ( clusNum len -- flag )
+   FSINITED @ INVERT 
+   IF 2DROP FALSE CR ." FS not inited error. " EXIT THEN 
+   -1 FSCURRSECTNUM ! SWAP FSREADCLUS INVERT 
+   IF DROP FALSE CR ." Read cluster error. " EXIT THEN 
+   FSCLUSBUFF SWAP DUMP TRUE ;
+
+: FSSHOWPWD  ( -- flag )
+   CR ." dircount=" FSDIRCNT ?
+   FSPATH FSDIRCLUSTERS FSDIRCNT @ 0 
+   DO
+     OVER COUNT TYPE SPACE DUP @ U. 
+     CELL+ SWAP FSMAXNAMELEN + SWAP 
+   LOOP 2DROP ;
+
+( ***** End of words for debugging *****)
+
+DECIMAL
+

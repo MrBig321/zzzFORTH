@@ -1,0 +1,118 @@
+( TODO)
+: MAZEIMPL ; 
+
+: KEY? KEYW DISCARD DROP ; 
+
+15 CONSTANT #ROWS 
+25 CONSTANT #COLS 
+
+35 CONSTANT WALL   ( '#')
+32 CONSTANT PATH   ( ' ')
+83 CONSTANT START  ( 'S')
+69 CONSTANT END    ( 'E')
+
+1 CONSTANT STARTROW 
+1 CONSTANT STARTCOL 
+
+4 CONSTANT DIRCNT 
+
+: ARRAY  ( #rows #cols -- )
+   CREATE DUP , * HERE OVER ALLOT SWAP WALL FILL 
+   DOES> ROT OVER @ * + + CELL+ ; 
+
+: BARRAY  ( #rows #cols -- )
+   CREATE DUP , * CELLS HERE OVER ALLOT SWAP FALSE FILL  
+   DOES> ROT OVER @ * + + CELL+ ; 
+
+#ROWS #COLS ARRAY MAZE 
+#ROWS #COLS BARRAY VISITED 
+
+CREATE DIRS 0 C, 1 C, 2 C, 3 C, 
+CREATE DIRSP DIRCNT ALLOT  
+
+: CPDIRS  ( -- )
+   DIRS DIRSP DIRCNT CMOVE ; 
+
+( Random number generation -- High level )
+VARIABLE rnd   HERE rnd !
+: RANDOM  rnd @ 31421 *  6927 +  DUP rnd ! ;
+: CHOOSE  ( u1 -- u2 )  RANDOM UM*  NIP ;
+
+( How to use)
+( To choose a random number between zero and ten [but exclusive of ten])
+( simply enter)
+
+( 10 CHOOSE)
+
+( and CHOOSE will leave the random number on the stack.)
+
+: RNDPERM  ( -- )
+   CPDIRS DIRCNT 0 
+   DO 
+    100 CHOOSE 4 MOD 
+    ( j )
+    DIRSP I + C@ 
+    ( j temp )
+    OVER DIRSP + C@ DIRSP I + C! 
+    SWAP DIRSP + C! 
+   LOOP ; 
+
+: SETDATA  ( #row #col -- )
+   2DUP 2>R TRUE 2R> VISITED ! 
+   PATH ROT ROT MAZE C! ; 
+
+( If we used a byte-array with C, then -1 would be positive FF, because the 31st bit is the sign-bit, and FF would just be a byte) 
+CREATE DR -1 , 0 , 1 ,  0 ,  
+CREATE DC  0 , 1 , 0 , -1 , 
+
+: ISVALID  ( #row #col -- flag )
+   OVER 0> SWAP #ROWS 1- < AND ( #col ) DUP 0> SWAP #COLS 1- < AND AND ;  
+  
+( 1. GRAPH GENERATION: Randomized DFS [Recursive Backtracker])
+( Steps by 2 units to leave a 1-cell wall between carved passages)
+: GENMAZEDFS  ( #row #col -- )
+   2DUP SETDATA RNDPERM 
+   DIRCNT 0 
+   DO
+    ( #row #col )
+    DIRSP I + C@ 
+    ( #row #col d )
+    >R OVER DR R@ 2 LSHIFT + @ 2* + 
+    ( #row #col nr )   ( R: d )
+    OVER DC R@ 2 LSHIFT + @ 2* + 
+    ( #row #col nr nc )   ( R: d )
+    2DUP ISVALID 
+ ( #row #col flag nr nc )   ( R: d )
+ROT ROT 2DUP VISITED @ INVERT 
+ ( #row #col flag nr nc flag )   ( R: d )
+>R ROT R> AND R> SWAP 
+    ( #row #col nr nc d flag ) 
+    IF  ( knock down wall)
+      ROT ROT 2>R >R  
+     ( #row #col ) ( R: nr nc d ) 
+      SWAP DR R@ 2 LSHIFT + @ + SWAP 
+     ( idxR #col ) ( R: nr nc d ) 
+      DC R> 2 LSHIFT + @ + 
+     ( idxR idxC ) ( R: nr nc ) 
+      PATH ROT ROT MAZE C! 2R>
+     ( nr nc ) 
+      RECURSE  
+    THEN 
+    2DROP DROP
+   LOOP 2DROP ; 
+
+STARTROW STARTCOL GENMAZEDFS 
+
+START STARTROW STARTCOL MAZE C! 
+END #ROWS 2 - #COLS 2 - MAZE C! 
+
+: PRMAZE  ( -- )
+   CR ." Generated Labyrinth (DFS Spanning Tree):" 
+   CR #ROWS 0 DO 
+            CR #COLS 0 DO J I MAZE C@ EMIT LOOP 
+          LOOP ;  
+
+PRMAZE 
+
+
+

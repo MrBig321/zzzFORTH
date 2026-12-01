@@ -1,0 +1,34 @@
+: STACKIMPL ;
+
+DECIMAL 
+
+32 CONSTANT STACKDEPTH 
+CREATE STACK STACKDEPTH ALLOT 
+STACK STACKDEPTH ERASE  ( if we erase it before ALLOT, then ALLOT text will be there because of WORD)
+( Although we can erase it after ALLOT with HERE )
+VARIABLE SP 
+STACK STACKDEPTH + 1- CONSTANT SP0 
+SP0 SP !
+
+: STACK!  ( -- )
+   SP @ C! ;
+
+: STACK@  ( -- )
+   SP @ C@ ; 
+
+: DECSP  ( -- )
+   -1 SP +! ;
+
+: INCSP  ( -- )
+   1 SP +! ;
+
+: PUSH  ( x y -- )
+   STACK! DECSP STACK! DECSP ;
+
+: POP  ( -- x y )
+   INCSP STACK@ INCSP STACK@ ;
+
+: STACKEMPTY?  ( -- flag )
+   SP0 SP @ = ; 
+
+
