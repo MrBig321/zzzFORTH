@@ -1,0 +1,1 @@
+Usage: agrep pattern [-b|-exec command|-subs string]
